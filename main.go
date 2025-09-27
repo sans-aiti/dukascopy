@@ -1,0 +1,185 @@
+package main
+
+import (
+	"fmt"
+	"io"
+	"log"
+	"net/http"
+	"os"
+	"path/filepath"
+	"sync"
+	"time"
+
+	"github.com/joho/godotenv"
+)
+
+const (
+	ColorReset  = "\033[0m"
+	ColorBlue   = "\033[34m"
+	ColorRed    = "\033[31m"
+	ColorGreen  = "\033[32m"
+	ColorYellow = "\033[33m"
+	ColorCyan   = "\033[36m"
+)
+
+var httpClient = &http.Client{
+	Timeout: 30 * time.Second,
+}
+
+const DukascopyURL = "https://datafeed.dukascopy.com/datafeed"
+
+func buildURL(symbol string, t time.Time) string {
+	year := t.Year()
+	month := int(t.Month()) - 1
+	day := t.Day()
+	hour := t.Hour()
+	return fmt.Sprintf(
+		"%s/%s/%04d/%02d/%02d/%02dh_ticks.bi5",
+		DukascopyURL, symbol, year, month, day, hour,
+	)
+}
+
+func downloadAndSave(url string, fullPath string) error {
+	resp, err := httpClient.Get(url)
+	if err != nil {
+		return fmt.Errorf("request failed: %w", err)
+	}
+	defer func() {
+		if err := resp.Body.Close(); err != nil {
+			log.Printf(ColorYellow+"[WARN ] Failed to close response body for %s: %v"+ColorReset, url, err)
+		}
+	}()
+
+	if resp.StatusCode == http.StatusOK {
+		file, err := os.Create(fullPath)
+		if err != nil {
+			return fmt.Errorf("could not create file '%s': %w", fullPath, err)
+		}
+		_, copyErr := io.Copy(file, resp.Body)
+		fileCloseErr := file.Close()
+		if copyErr != nil {
+			return fmt.Errorf("could not write to file: %w", copyErr)
+		}
+		if fileCloseErr != nil {
+			return fmt.Errorf("could not close file: %w", fileCloseErr)
+		}
+		return nil
+	}
+
+	if resp.StatusCode == http.StatusNotFound {
+		file, err := os.Create(fullPath)
+		if err != nil {
+			return fmt.Errorf("could not create empty file '%s': %w", fullPath, err)
+		}
+		if err := file.Close(); err != nil {
+			return fmt.Errorf("could not close empty file: %w", err)
+		}
+		return nil
+	}
+
+	return fmt.Errorf("bad status code: %d", resp.StatusCode)
+}
+
+type Job struct {
+	symbol     string
+	targetTime time.Time
+}
+
+func worker(id int, jobs <-chan Job, wg *sync.WaitGroup) {
+	for j := range jobs {
+		year := j.targetTime.Year()
+		outputDir := filepath.Join("resources", "bi5", j.symbol, fmt.Sprintf("%04d", year))
+		outputFilename := fmt.Sprintf(
+			"%s-%s.bi5",
+			j.symbol,
+			j.targetTime.Format("2006-01-02-15"),
+		)
+		fullPath := filepath.Join(outputDir, outputFilename)
+
+		if _, err := os.Stat(fullPath); err == nil {
+			log.Printf(ColorCyan+"[CACHE] Worker %-2d ↦ Skipping   %-6s @ %s (already exists)"+ColorReset, id, j.symbol, j.targetTime.Format("2006-01-02 15:04"))
+			wg.Done()
+			continue
+		}
+
+		if err := os.MkdirAll(outputDir, 0755); err != nil {
+			log.Fatalf(ColorRed+"\n[FATAL] Worker %-2d | %s @ %s | Could not create directory: %v"+ColorReset, id, j.symbol, j.targetTime.Format(time.RFC3339), err)
+		} else {
+			url := buildURL(j.symbol, j.targetTime)
+
+			if err := downloadAndSave(url, fullPath); err != nil {
+				log.Fatalf(ColorRed+"\n[FATAL] Unrecoverable download error, stopping all processes. Details:\nWorker %-2d | %s @ %s | %v"+ColorReset, id, j.symbol, j.targetTime.Format(time.RFC3339), err)
+			} else {
+				log.Printf(ColorGreen+"[OK   ] Worker %-2d ✔ Success    %-6s @ %s"+ColorReset, id, j.symbol, j.targetTime.Format("2006-01-02 15:04"))
+			}
+		}
+		wg.Done()
+	}
+}
+
+func main() {
+	log.SetFlags(log.Ldate | log.Ltime | log.Lmicroseconds)
+
+	var startDate, endDate time.Time
+	if err := godotenv.Load(); err != nil {
+		log.Printf(ColorYellow + "[WARN ] .env file not found. Defaulting to today's date." + ColorReset)
+		today := time.Now().UTC()
+		startDate = today
+		endDate = today
+	} else {
+		dateLayout := "2006-01-02"
+		startDateStr := os.Getenv("START_DATE")
+		endDateStr := os.Getenv("END_DATE")
+
+		var parseErr error
+		startDate, parseErr = time.Parse(dateLayout, startDateStr)
+		if parseErr != nil {
+			log.Fatalf(ColorRed+"[FATAL] Invalid START_DATE format in .env. Please use YYYY-MM-DD. Error: %v"+ColorReset, parseErr)
+		}
+		endDate, parseErr = time.Parse(dateLayout, endDateStr)
+		if parseErr != nil {
+			log.Fatalf(ColorRed+"[FATAL] Invalid END_DATE format in .env. Please use YYYY-MM-DD. Error: %v"+ColorReset, parseErr)
+		}
+		log.Printf(ColorBlue+"[INFO ] .env file loaded. Using date range: %s to %s"+ColorReset, startDate.Format(dateLayout), endDate.Format(dateLayout))
+	}
+
+	instruments := []string{
+		"XAUUSD", "AUDJPY", "CHFJPY", "CADJPY", "GBPJPY", "EURJPY",
+		"NZDJPY", "USDJPY", "GBPUSD", "EURUSD", "USDCHF", "USDCAD",
+		"AUDUSD", "NZDUSD", "EURGBP", "EURNZD",
+	}
+
+	numWorkers := 15
+	totalStartTime := time.Now()
+
+	for d := startDate; !d.After(endDate); d = d.AddDate(0, 0, 1) {
+		dayStartTime := time.Now()
+
+		log.Printf(ColorYellow+"[PROC ] Starting processing for date: %s"+ColorReset, d.Format("2006-01-02"))
+		var wg sync.WaitGroup
+		jobs := make(chan Job, 100)
+
+		for w := 1; w <= numWorkers; w++ {
+			go worker(w, jobs, &wg)
+		}
+
+		totalJobsToday := 0
+		for _, symbol := range instruments {
+			for h := 0; h < 24; h++ {
+				wg.Add(1)
+				totalJobsToday++
+				targetTime := time.Date(d.Year(), d.Month(), d.Day(), h, 0, 0, 0, time.UTC)
+				jobs <- Job{symbol: symbol, targetTime: targetTime}
+			}
+		}
+
+		close(jobs)
+		wg.Wait()
+
+		duration := time.Since(dayStartTime)
+		log.Printf(ColorGreen+"[DONE ] Finished processing for date: %s (took %v)"+ColorReset, d.Format("2006-01-02"), duration.Round(time.Millisecond))
+	}
+
+	totalDuration := time.Since(totalStartTime)
+	log.Printf(ColorGreen+"[DONE ] All download tasks for all dates completed. (Total time: %v)"+ColorReset, totalDuration.Round(time.Millisecond))
+}
