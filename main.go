@@ -15,14 +15,14 @@ import (
 
 const (
 	ColorReset  = "\033[0m"
-	ColorBlue   = "\033[34m"
 	ColorRed    = "\033[31m"
 	ColorGreen  = "\033[32m"
 	ColorYellow = "\033[33m"
+	ColorBlue   = "\033[34m"
 	ColorCyan   = "\033[36m"
 )
 
-var httpClient = &http.Client{
+var defaultHttpClient = &http.Client{
 	Timeout: 30 * time.Second,
 }
 
@@ -39,14 +39,14 @@ func buildURL(symbol string, t time.Time) string {
 	)
 }
 
-func downloadAndSave(url string, fullPath string) error {
-	resp, err := httpClient.Get(url)
+func downloadAndSave(requestURL string, fullPath string) error {
+	resp, err := defaultHttpClient.Get(requestURL)
 	if err != nil {
 		return fmt.Errorf("request failed: %w", err)
 	}
 	defer func() {
 		if err := resp.Body.Close(); err != nil {
-			log.Printf(ColorYellow+"[WARN ] Failed to close response body for %s: %v"+ColorReset, url, err)
+			log.Printf(ColorYellow+"[WARN ] Failed to close response body for %s: %v"+ColorReset, requestURL, err)
 		}
 	}()
 
@@ -105,9 +105,9 @@ func worker(id int, jobs <-chan Job, wg *sync.WaitGroup) {
 		if err := os.MkdirAll(outputDir, 0755); err != nil {
 			log.Fatalf(ColorRed+"\n[FATAL] Worker %-2d | %s @ %s | Could not create directory: %v"+ColorReset, id, j.symbol, j.targetTime.Format(time.RFC3339), err)
 		} else {
-			url := buildURL(j.symbol, j.targetTime)
+			requestURL := buildURL(j.symbol, j.targetTime)
 
-			if err := downloadAndSave(url, fullPath); err != nil {
+			if err := downloadAndSave(requestURL, fullPath); err != nil {
 				log.Fatalf(ColorRed+"\n[FATAL] Unrecoverable download error, stopping all processes. Details:\nWorker %-2d | %s @ %s | %v"+ColorReset, id, j.symbol, j.targetTime.Format(time.RFC3339), err)
 			} else {
 				log.Printf(ColorGreen+"[OK   ] Worker %-2d ✔ Success    %-6s @ %s"+ColorReset, id, j.symbol, j.targetTime.Format("2006-01-02 15:04"))
@@ -120,17 +120,19 @@ func worker(id int, jobs <-chan Job, wg *sync.WaitGroup) {
 func main() {
 	log.SetFlags(log.Ldate | log.Ltime | log.Lmicroseconds)
 
-	var startDate, endDate time.Time
 	if err := godotenv.Load(); err != nil {
-		log.Printf(ColorYellow + "[WARN ] .env file not found. Defaulting to today's date." + ColorReset)
+		log.Printf(ColorYellow + "[WARN ] .env file not found." + ColorReset)
+	}
+
+	numWorkers := 15
+	var startDate, endDate time.Time
+	if os.Getenv("START_DATE") == "" || os.Getenv("END_DATE") == "" {
+		log.Printf(ColorYellow + "[WARN ] START_DATE/END_DATE not found. Defaulting to today's date." + ColorReset)
 		today := time.Now().UTC()
-		startDate = today
-		endDate = today
+		startDate, endDate = today, today
 	} else {
 		dateLayout := "2006-01-02"
-		startDateStr := os.Getenv("START_DATE")
-		endDateStr := os.Getenv("END_DATE")
-
+		startDateStr, endDateStr := os.Getenv("START_DATE"), os.Getenv("END_DATE")
 		var parseErr error
 		startDate, parseErr = time.Parse(dateLayout, startDateStr)
 		if parseErr != nil {
@@ -148,17 +150,16 @@ func main() {
 		"NZDJPY", "USDJPY", "GBPUSD", "EURUSD", "USDCHF", "USDCAD",
 		"AUDUSD", "NZDUSD", "EURGBP", "EURNZD",
 	}
-
-	numWorkers := 15
 	totalStartTime := time.Now()
 
 	for d := startDate; !d.After(endDate); d = d.AddDate(0, 0, 1) {
 		dayStartTime := time.Now()
-
 		log.Printf(ColorYellow+"[PROC ] Starting processing for date: %s"+ColorReset, d.Format("2006-01-02"))
+
 		var wg sync.WaitGroup
 		jobs := make(chan Job, 100)
 
+		log.Printf(ColorBlue+"[INFO ] Initializing %d workers..."+ColorReset, numWorkers)
 		for w := 1; w <= numWorkers; w++ {
 			go worker(w, jobs, &wg)
 		}
@@ -175,11 +176,10 @@ func main() {
 
 		close(jobs)
 		wg.Wait()
-
 		duration := time.Since(dayStartTime)
 		log.Printf(ColorGreen+"[DONE ] Finished processing for date: %s (took %v)"+ColorReset, d.Format("2006-01-02"), duration.Round(time.Millisecond))
 	}
 
 	totalDuration := time.Since(totalStartTime)
-	log.Printf(ColorGreen+"[DONE ] All download tasks for all dates completed. (Total time: %v)"+ColorReset, totalDuration.Round(time.Millisecond))
+	log.Printf(ColorGreen+"\n[DONE ] All download tasks for all dates completed. (Total time: %v)"+ColorReset, totalDuration.Round(time.Millisecond))
 }

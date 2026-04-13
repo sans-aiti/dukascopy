@@ -1,0 +1,16 @@
+version: '3.8'
+
+services:
+  ingestion-1:
+    image: sansalfian/ingestion-ticks:1.0.0
+    container_name: ingestion-1
+    environment:
+      - START_DATE=2025-05-28
+      - END_DATE=2025-05-28
+      - CLICKHOUSE_HOST=192.168.18.18
+      - CLICKHOUSE_PORT=9000
+      - CLICKHOUSE_DB=geonera
+      - CLICKHOUSE_USER=admin
+      - CLICKHOUSE_PASSWORD=sans
+    volumes:
+      - /home/sans/geonera/ingestion/resources:/app/resources
