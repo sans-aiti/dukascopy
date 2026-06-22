@@ -1,12 +1,14 @@
 package main
 
 import (
+	"bufio"
 	"fmt"
 	"io"
 	"log"
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -125,61 +127,103 @@ func main() {
 	}
 
 	numWorkers := 15
-	var startDate, endDate time.Time
-	if os.Getenv("START_DATE") == "" || os.Getenv("END_DATE") == "" {
-		log.Printf(ColorYellow + "[WARN ] START_DATE/END_DATE not found. Defaulting to today's date." + ColorReset)
-		today := time.Now().UTC()
-		startDate, endDate = today, today
-	} else {
-		dateLayout := "2006-01-02"
-		startDateStr, endDateStr := os.Getenv("START_DATE"), os.Getenv("END_DATE")
-		var parseErr error
-		startDate, parseErr = time.Parse(dateLayout, startDateStr)
-		if parseErr != nil {
-			log.Fatalf(ColorRed+"[FATAL] Invalid START_DATE format in .env. Please use YYYY-MM-DD. Error: %v"+ColorReset, parseErr)
-		}
-		endDate, parseErr = time.Parse(dateLayout, endDateStr)
-		if parseErr != nil {
-			log.Fatalf(ColorRed+"[FATAL] Invalid END_DATE format in .env. Please use YYYY-MM-DD. Error: %v"+ColorReset, parseErr)
-		}
-		log.Printf(ColorBlue+"[INFO ] .env file loaded. Using date range: %s to %s"+ColorReset, startDate.Format(dateLayout), endDate.Format(dateLayout))
+	jobs := make(chan Job, 100)
+	var wg sync.WaitGroup
+
+	log.Printf(ColorBlue+"[INFO ] Initializing %d workers..."+ColorReset, numWorkers)
+	for w := 1; w <= numWorkers; w++ {
+		go worker(w, jobs, &wg)
 	}
 
-	instruments := []string{
-		"XAUUSD", "AUDJPY", "CHFJPY", "CADJPY", "GBPJPY", "EURJPY",
-		"NZDJPY", "USDJPY", "GBPUSD", "EURUSD", "USDCHF", "USDCAD",
-		"AUDUSD", "NZDUSD", "EURGBP", "EURNZD",
-	}
 	totalStartTime := time.Now()
+	missingFilePath := "missing-bi5.txt"
 
-	for d := startDate; !d.After(endDate); d = d.AddDate(0, 0, 1) {
-		dayStartTime := time.Now()
-		log.Printf(ColorYellow+"[PROC ] Starting processing for date: %s"+ColorReset, d.Format("2006-01-02"))
+	if _, err := os.Stat(missingFilePath); err == nil {
+		log.Printf(ColorBlue+"[INFO ] Found %s. Processing based on this file."+ColorReset, missingFilePath)
+		file, err := os.Open(missingFilePath)
+		if err != nil {
+			log.Fatalf(ColorRed+"[FATAL] Could not open %s: %v"+ColorReset, missingFilePath, err)
+		}
+		defer file.Close()
 
-		var wg sync.WaitGroup
-		jobs := make(chan Job, 100)
+		scanner := bufio.NewScanner(file)
+		jobCount := 0
+		for scanner.Scan() {
+			line := strings.TrimSpace(scanner.Text())
+			if line == "" {
+				continue
+			}
+			parts := strings.Split(line, "-")
+			if len(parts) != 5 {
+				log.Printf(ColorYellow+"[WARN ] Skipping invalid line in %s: %s"+ColorReset, missingFilePath, line)
+				continue
+			}
+			symbol := parts[0]
+			dateStr := fmt.Sprintf("%s-%s-%s", parts[1], parts[2], parts[3])
+			hourStr := parts[4]
 
-		log.Printf(ColorBlue+"[INFO ] Initializing %d workers..."+ColorReset, numWorkers)
-		for w := 1; w <= numWorkers; w++ {
-			go worker(w, jobs, &wg)
+			targetTime, err := time.Parse("2006-01-02 15", dateStr+" "+hourStr)
+			if err != nil {
+				log.Printf(ColorYellow+"[WARN ] Skipping invalid date/time format in %s ('%s %s'): %v"+ColorReset, missingFilePath, dateStr, hourStr, err)
+				continue
+			}
+
+			wg.Add(1)
+			jobs <- Job{symbol: symbol, targetTime: targetTime}
+			jobCount++
 		}
 
-		totalJobsToday := 0
-		for _, symbol := range instruments {
-			for h := 0; h < 24; h++ {
-				wg.Add(1)
-				totalJobsToday++
-				targetTime := time.Date(d.Year(), d.Month(), d.Day(), h, 0, 0, 0, time.UTC)
-				jobs <- Job{symbol: symbol, targetTime: targetTime}
+		if err := scanner.Err(); err != nil {
+			log.Fatalf(ColorRed+"[FATAL] Error reading %s: %v"+ColorReset, missingFilePath, err)
+		}
+		log.Printf(ColorBlue+"[INFO ] Queued %d jobs from %s."+ColorReset, jobCount, missingFilePath)
+
+	} else {
+		log.Printf(ColorBlue+"[INFO ] %s not found. Using date range from .env."+ColorReset, missingFilePath)
+		var startDate, endDate time.Time
+		if os.Getenv("START_DATE") == "" || os.Getenv("END_DATE") == "" {
+			log.Printf(ColorYellow + "[WARN ] START_DATE/END_DATE not found. Defaulting to today's date." + ColorReset)
+			today := time.Now().UTC()
+			startDate, endDate = today, today
+		} else {
+			dateLayout := "2006-01-02"
+			startDateStr, endDateStr := os.Getenv("START_DATE"), os.Getenv("END_DATE")
+			var parseErr error
+			startDate, parseErr = time.Parse(dateLayout, startDateStr)
+			if parseErr != nil {
+				log.Fatalf(ColorRed+"[FATAL] Invalid START_DATE format in .env. Please use YYYY-MM-DD. Error: %v"+ColorReset, parseErr)
+			}
+			endDate, parseErr = time.Parse(dateLayout, endDateStr)
+			if parseErr != nil {
+				log.Fatalf(ColorRed+"[FATAL] Invalid END_DATE format in .env. Please use YYYY-MM-DD. Error: %v"+ColorReset, parseErr)
+			}
+			log.Printf(ColorBlue+"[INFO ] .env file loaded. Using date range: %s to %s"+ColorReset, startDate.Format(dateLayout), endDate.Format(dateLayout))
+		}
+
+		instruments := []string{
+			"XAUUSD", "AUDJPY", "CHFJPY", "CADJPY", "GBPJPY", "EURJPY",
+			"NZDJPY", "USDJPY", "GBPUSD", "EURUSD", "USDCHF", "USDCAD",
+			"AUDUSD", "NZDUSD", "EURGBP", "EURNZD",
+		}
+
+		jobCount := 0
+		for d := startDate; !d.After(endDate); d = d.AddDate(0, 0, 1) {
+			for _, symbol := range instruments {
+				for h := 0; h < 24; h++ {
+					wg.Add(1)
+					targetTime := time.Date(d.Year(), d.Month(), d.Day(), h, 0, 0, 0, time.UTC)
+					jobs <- Job{symbol: symbol, targetTime: targetTime}
+					jobCount++
+				}
 			}
 		}
-
-		close(jobs)
-		wg.Wait()
-		duration := time.Since(dayStartTime)
-		log.Printf(ColorGreen+"[DONE ] Finished processing for date: %s (took %v)"+ColorReset, d.Format("2006-01-02"), duration.Round(time.Millisecond))
+		log.Printf(ColorBlue+"[INFO ] Queued %d jobs from date range."+ColorReset, jobCount)
 	}
 
+	log.Printf(ColorBlue + "[INFO ] All jobs queued. Closing job channel and waiting for workers to finish..." + ColorReset)
+	close(jobs)
+	wg.Wait()
+
 	totalDuration := time.Since(totalStartTime)
-	log.Printf(ColorGreen+"\n[DONE ] All download tasks for all dates completed. (Total time: %v)"+ColorReset, totalDuration.Round(time.Millisecond))
+	log.Printf(ColorGreen+"\n[DONE ] All download tasks completed. (Total time: %v)"+ColorReset, totalDuration.Round(time.Millisecond))
 }
