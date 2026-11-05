@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -53,33 +54,42 @@ func downloadAndSave(requestURL string, fullPath string) error {
 	}()
 
 	if resp.StatusCode == http.StatusOK {
-		file, err := os.Create(fullPath)
-		if err != nil {
-			return fmt.Errorf("could not create file '%s': %w", fullPath, err)
-		}
-		_, copyErr := io.Copy(file, resp.Body)
-		fileCloseErr := file.Close()
-		if copyErr != nil {
-			return fmt.Errorf("could not write to file: %w", copyErr)
-		}
-		if fileCloseErr != nil {
-			return fmt.Errorf("could not close file: %w", fileCloseErr)
-		}
-		return nil
+		return writeFileAtomically(fullPath, resp.Body)
 	}
 
 	if resp.StatusCode == http.StatusNotFound {
-		file, err := os.Create(fullPath)
-		if err != nil {
-			return fmt.Errorf("could not create empty file '%s': %w", fullPath, err)
-		}
-		if err := file.Close(); err != nil {
-			return fmt.Errorf("could not close empty file: %w", err)
-		}
-		return nil
+		return writeFileAtomically(fullPath, strings.NewReader(""))
 	}
 
 	return fmt.Errorf("bad status code: %d", resp.StatusCode)
+}
+
+func writeFileAtomically(fullPath string, content io.Reader) error {
+	temporaryPath := fullPath + ".part"
+	file, err := os.Create(temporaryPath)
+	if err != nil {
+		return fmt.Errorf("could not create temporary file '%s': %w", temporaryPath, err)
+	}
+
+	_, copyErr := io.Copy(file, content)
+	closeErr := file.Close()
+	if copyErr != nil || closeErr != nil {
+		if removeErr := os.Remove(temporaryPath); removeErr != nil && !os.IsNotExist(removeErr) {
+			log.Printf(ColorYellow+"[WARN ] Could not remove incomplete file %s: %v"+ColorReset, temporaryPath, removeErr)
+		}
+		if copyErr != nil {
+			return fmt.Errorf("could not write temporary file: %w", copyErr)
+		}
+		return fmt.Errorf("could not close temporary file: %w", closeErr)
+	}
+
+	if err := os.Rename(temporaryPath, fullPath); err != nil {
+		if removeErr := os.Remove(temporaryPath); removeErr != nil && !os.IsNotExist(removeErr) {
+			log.Printf(ColorYellow+"[WARN ] Could not remove temporary file %s: %v"+ColorReset, temporaryPath, removeErr)
+		}
+		return fmt.Errorf("could not finalize file '%s': %w", fullPath, err)
+	}
+	return nil
 }
 
 type Job struct {
@@ -87,10 +97,10 @@ type Job struct {
 	targetTime time.Time
 }
 
-func worker(id int, jobs <-chan Job, wg *sync.WaitGroup) {
+func worker(id int, jobs <-chan Job, wg *sync.WaitGroup, outputRoot string) {
 	for j := range jobs {
 		year := j.targetTime.Year()
-		outputDir := filepath.Join("resources", "bi5", j.symbol, fmt.Sprintf("%04d", year))
+		outputDir := filepath.Join(outputRoot, j.symbol, fmt.Sprintf("%04d", year))
 		outputFilename := fmt.Sprintf(
 			"%s-%s.bi5",
 			j.symbol,
@@ -127,12 +137,30 @@ func main() {
 	}
 
 	numWorkers := 15
+	if configuredWorkers := strings.TrimSpace(os.Getenv("DOWNLOAD_WORKERS")); configuredWorkers != "" {
+		parsedWorkers, err := strconv.Atoi(configuredWorkers)
+		if err != nil || parsedWorkers < 1 || parsedWorkers > 100 {
+			log.Fatalf(ColorRed + "[FATAL] DOWNLOAD_WORKERS must be an integer between 1 and 100" + ColorReset)
+		}
+		numWorkers = parsedWorkers
+	}
+	outputRoot := strings.TrimSpace(os.Getenv("BI5_ROOT"))
+	if outputRoot == "" {
+		outputRoot = filepath.Join("resources", "bi5")
+	}
+	instruments, err := selectedInstruments(os.Getenv("INSTRUMENT"))
+	if err != nil {
+		log.Fatalf(ColorRed+"[FATAL] Invalid instrument configuration: %v"+ColorReset, err)
+	}
+	log.Printf(ColorBlue+"[INFO ] Instruments: %s"+ColorReset, strings.Join(instruments, ","))
+	log.Printf(ColorBlue+"[INFO ] BI5 root: %s"+ColorReset, outputRoot)
+
 	jobs := make(chan Job, 100)
 	var wg sync.WaitGroup
 
 	log.Printf(ColorBlue+"[INFO ] Initializing %d workers..."+ColorReset, numWorkers)
 	for w := 1; w <= numWorkers; w++ {
-		go worker(w, jobs, &wg)
+		go worker(w, jobs, &wg, outputRoot)
 	}
 
 	totalStartTime := time.Now()
@@ -200,12 +228,6 @@ func main() {
 			log.Printf(ColorBlue+"[INFO ] .env file loaded. Using date range: %s to %s"+ColorReset, startDate.Format(dateLayout), endDate.Format(dateLayout))
 		}
 
-		instruments := []string{
-			"XAUUSD", "AUDJPY", "CHFJPY", "CADJPY", "GBPJPY", "EURJPY",
-			"NZDJPY", "USDJPY", "GBPUSD", "EURUSD", "USDCHF", "USDCAD",
-			"AUDUSD", "NZDUSD", "EURGBP", "EURNZD",
-		}
-
 		jobCount := 0
 		for d := startDate; !d.After(endDate); d = d.AddDate(0, 0, 1) {
 			for _, symbol := range instruments {
@@ -226,4 +248,25 @@ func main() {
 
 	totalDuration := time.Since(totalStartTime)
 	log.Printf(ColorGreen+"\n[DONE ] All download tasks completed. (Total time: %v)"+ColorReset, totalDuration.Round(time.Millisecond))
+}
+
+func selectedInstruments(configured string) ([]string, error) {
+	all := []string{
+		"XAUUSD", "AUDJPY", "CHFJPY", "CADJPY", "GBPJPY", "EURJPY",
+		"NZDJPY", "USDJPY", "GBPUSD", "EURUSD", "USDCHF", "USDCAD",
+		"AUDUSD", "NZDUSD", "EURGBP", "EURNZD",
+	}
+
+	configured = strings.ToUpper(strings.TrimSpace(configured))
+	if configured == "" {
+		return all, nil
+	}
+
+	for _, instrument := range all {
+		if configured == instrument {
+			return []string{instrument}, nil
+		}
+	}
+
+	return nil, fmt.Errorf("unsupported INSTRUMENT %q", configured)
 }
